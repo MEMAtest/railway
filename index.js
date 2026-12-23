@@ -116,7 +116,7 @@ setInterval(() => {
 const kafkaConfig = direct.settings(process.env);
 const allowHuxley = process.env.HUXLEY_FALLBACK === 'true';
 
-const SEED_CRS = ['PNW', 'PNE', 'ANZ', 'BIK', 'NWD', 'LBG', 'VIC', 'WAT', 'CHX', 'CST', 'BFR', 'ECR', 'CLJ'];
+const SEED_CRS = ['PNW', 'PNE', 'ANZ', 'BIK', 'NWD', 'KTH', 'CYP', 'CLK', 'SYD', 'BKJ', 'LBG', 'VIC', 'WAT', 'CHX', 'CST', 'BFR', 'ECR', 'CLJ'];
 const SEED_CRS_SET = new Set(SEED_CRS);
 
 const HOT_TTL_MS = 30 * 60 * 1000;

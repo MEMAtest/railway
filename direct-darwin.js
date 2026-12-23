@@ -14,18 +14,24 @@ function settings(env) {
     return { configured, brokers, groupId, topic, sasl: { mechanism: 'plain', username, password } };
 }
 
-function decodeUpdate(message, now = Date.now()) {
+function decodeBootstrap(message, now = Date.now(), maxAgeMs = 4 * 60 * 60 * 1000) {
     try {
         const record = JSON.parse(message.value.toString('utf8'));
         const data = typeof record.bytes === 'string' ? JSON.parse(record.bytes) : record;
         if (!data?.uR || typeof data.uR !== 'object' || Array.isArray(data.uR)) return null;
         if (!['TS', 'schedule', 'OW', 'formationLoading', 'association'].some(key => data.uR[key] != null)) return null;
         const sourceTime = data.ts == null ? Number(message.timestamp) : Date.parse(data.ts);
-        if (!Number.isFinite(sourceTime) || sourceTime < now - MAX_FEED_AGE_MS || sourceTime > now + 30_000) return null;
-        return { data, sourceTime };
+        if (!Number.isFinite(sourceTime) || sourceTime < now - maxAgeMs || sourceTime > now + 30_000) return null;
+        const live = sourceTime >= now - MAX_FEED_AGE_MS;
+        return { data, sourceTime, live };
     } catch (_) {
         return null;
     }
+}
+
+function decodeUpdate(message, now = Date.now()) {
+    const decoded = decodeBootstrap(message, now, MAX_FEED_AGE_MS);
+    return decoded && decoded.live ? { data: decoded.data, sourceTime: decoded.sourceTime } : null;
 }
 
 function status(dep, cancelled) {
@@ -74,4 +80,14 @@ function validSubscription(subscription) {
     }
 }
 
-module.exports = { alertChange, boardReady, clock, decodeUpdate, flag, forecast, publicPlatform, settings, status, validSubscription };
+function tsTerminus(locations) {
+    if (!Array.isArray(locations) || !locations.length) return null;
+    for (let i = locations.length - 1; i >= 0; i--) {
+        const loc = locations[i];
+        if (!loc || !loc.tpl) continue;
+        if ((loc.pta || loc.wta) && !loc.ptd && !loc.wtd && !loc.wtp) return loc.tpl;
+    }
+    return null;
+}
+
+module.exports = { alertChange, boardReady, clock, decodeBootstrap, decodeUpdate, flag, forecast, publicPlatform, settings, status, tsTerminus, validSubscription };

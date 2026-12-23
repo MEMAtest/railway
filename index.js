@@ -116,7 +116,7 @@ setInterval(() => {
 const kafkaConfig = direct.settings(process.env);
 const allowHuxley = process.env.HUXLEY_FALLBACK === 'true';
 
-const SEED_CRS = ['PNW', 'PNE', 'ANZ', 'BIK', 'NWD'];
+const SEED_CRS = ['PNW', 'PNE', 'ANZ', 'BIK', 'NWD', 'LBG', 'VIC', 'WAT', 'CHX', 'CST', 'BFR', 'ECR', 'CLJ'];
 const SEED_CRS_SET = new Set(SEED_CRS);
 
 const HOT_TTL_MS = 30 * 60 * 1000;
@@ -641,35 +641,38 @@ function scheduleReconnect() {
     reconnectTimer = setTimeout(startKafkaConsumer, 30000);
 }
 
+let replayedOnBoot = false;
+
 function processDarwinMessage(message) {
     try {
-        const update = direct.decodeUpdate(message, Date.now());
+        const update = direct.decodeBootstrap(message, Date.now());
         if (!update) return;
-        const { data, sourceTime } = update;
+        const { data, sourceTime, live } = update;
+        const silent = !live;
 
-        if (sampleMessages.length < 5) {
+        if (live && sampleMessages.length < 5) {
             sampleMessages.push({ keys: Object.keys(data), hasUR: !!data.uR, sample: JSON.stringify(data).substring(0, 500) });
         }
 
         if (data.uR) {
-            // DIAGNOSTIC: tally uR.* message types so we can see whether formation /
-            // loading data actually flows in this feed (for the coach-loading feature).
-            for (const k of Object.keys(data.uR)) msgTypeCounts[k] = (msgTypeCounts[k] || 0) + 1;
-            if (!formationSample && (data.uR.scheduleFormations || data.uR.formationLoading)) {
-                formationSample = JSON.stringify(data.uR.scheduleFormations || data.uR.formationLoading).substring(0, 1200);
-            }
-            if (!associationSample && data.uR.association) {
-                associationSample = JSON.stringify(data.uR.association).substring(0, 1000);
+            if (live) {
+                for (const k of Object.keys(data.uR)) msgTypeCounts[k] = (msgTypeCounts[k] || 0) + 1;
+                if (!formationSample && (data.uR.scheduleFormations || data.uR.formationLoading)) {
+                    formationSample = JSON.stringify(data.uR.scheduleFormations || data.uR.formationLoading).substring(0, 1200);
+                }
+                if (!associationSample && data.uR.association) {
+                    associationSample = JSON.stringify(data.uR.association).substring(0, 1000);
+                }
             }
             if (data.uR.TS) {
                 const arr = Array.isArray(data.uR.TS) ? data.uR.TS : [data.uR.TS];
-                arr.forEach(ts => processTrainStatus(ts, sourceTime));
+                arr.forEach(ts => processTrainStatus(ts, sourceTime, silent));
             }
             if (data.uR.schedule) {
                 const arr = Array.isArray(data.uR.schedule) ? data.uR.schedule : [data.uR.schedule];
-                arr.forEach(s => processSchedule(s, sourceTime));
+                arr.forEach(s => processSchedule(s, sourceTime, silent));
             }
-            if (data.uR.OW) {
+            if (live && data.uR.OW) {
                 const arr = Array.isArray(data.uR.OW) ? data.uR.OW : [data.uR.OW];
                 arr.forEach(ow => processStationMessage(ow));
             }
@@ -682,38 +685,53 @@ function processDarwinMessage(message) {
                 arr.forEach(a => processAssociation(a));
             }
         }
-        kafkaConnected = true;
-        messageCount++;
-        if (!lastUpdate || sourceTime > lastUpdate.getTime()) lastUpdate = new Date(sourceTime);
+        if (live) {
+            kafkaConnected = true;
+            messageCount++;
+            if (!lastUpdate || sourceTime > lastUpdate.getTime()) lastUpdate = new Date(sourceTime);
+        }
     } catch (e) { /* ignore malformed frames */ }
 }
 
-function processTrainStatus(ts, sourceTime) {
+function processTrainStatus(ts, sourceTime, silent = false) {
     if (!ts?.rid || !ts.Location) return;
     const locations = Array.isArray(ts.Location) ? ts.Location : [ts.Location];
+    const termTpl = direct.tsTerminus(locations);
+    if (termTpl && !ridToDestination.has(ts.rid)) {
+        ridToDestination.set(ts.rid, termTpl);
+        capMap(ridToDestination, 50000);
+    }
+    if (locations.length >= 2 && !ridToCalling.has(ts.rid)) {
+        const stops = locations
+            .filter(l => l && l.tpl && (l.ptd || l.pta))
+            .map(l => ({ tpl: l.tpl, t: l.ptd || l.pta || '', can: direct.flag(l.can) }));
+        if (stops.length >= 2) {
+            ridToCalling.set(ts.rid, stops);
+            capMap(ridToCalling, 50000);
+        }
+    }
 
     locations.forEach(loc => {
         if (!loc || !loc.tpl) return;
         if (recentStations.size < 15000) recentStations.add(loc.tpl);
         const crs = tiplocToCrs(loc.tpl);
         if (!crs || !isHot(crs)) return;
+        const destTpl = ridToDestination.get(ts.rid) || termTpl || null;
         updateDeparture(crs, {
             rid: ts.rid, uid: ts.uid, ssd: ts.ssd, tpl: loc.tpl, sourceTime,
             pta: loc.pta, ptd: loc.ptd, wta: loc.wta, wtd: loc.wtd,
             arr: loc.arr, dep: loc.dep,
             ...(loc.plat !== undefined ? { plat: loc.plat } : {}),
             ...(loc.can != null ? { cancelled: direct.flag(loc.can) } : {}),
+            ...(destTpl ? { destination: destTpl } : {}),
             delayed: !!ts.LateReason,
             lateReason: resolveReasonCode(ts.LateReason, LATE_REASONS),
             cancelReason: resolveReasonCode(ts.CancelReason, CANCEL_REASONS)
-            // destination intentionally omitted: TS Location lists are partial (only changed
-            // stops), so the last element is not reliably the train terminus. The authoritative
-            // terminus comes from the schedule's DT node via processSchedule / ridToDestination.
-        });
+        }, silent);
     });
 }
 
-function processSchedule(schedule, sourceTime) {
+function processSchedule(schedule, sourceTime, silent = false) {
     if (!schedule?.rid || (!schedule.OR && !schedule.IP && !schedule.DT)) return;
     const points = [
         ...(schedule.OR ? [schedule.OR] : []),
@@ -751,7 +769,7 @@ function processSchedule(schedule, sourceTime) {
             ...(p.plat !== undefined ? { plat: p.plat } : {}),
             activity: p.act,
             ...(destTpl ? { destination: destTpl } : {})
-        });
+        }, silent);
     });
 }
 
@@ -791,7 +809,7 @@ function keepEntry(d) {
     return (Date.now() - (d.createdAt || 0)) < GHOST_TTL_MS;
 }
 
-function updateDeparture(crs, trainData) {
+function updateDeparture(crs, trainData, silent = false) {
     const list = departures[crs] || (departures[crs] = []);
     trainData = Object.fromEntries(Object.entries(trainData).filter(([, value]) => value !== undefined));
     trainData.stationCode = crs;
@@ -815,7 +833,7 @@ function updateDeparture(crs, trainData) {
         const refTime = evictionTime(merged);
         if (refTime) merged.mins = calculateMinutes(refTime);
         list[i] = merged;
-        maybeNotifyPush(crs, merged);
+        if (!silent) maybeNotifyPush(crs, merged);
     } else {
         const refTime = evictionTime(trainData);
         if (refTime) trainData.mins = calculateMinutes(refTime);
@@ -858,10 +876,34 @@ async function startKafkaConsumer() {
     });
     try {
         console.log('Connecting to Darwin Kafka...');
+        let bootOffsets = null;
+        if (!replayedOnBoot) {
+            try {
+                const admin = kafka.admin();
+                await admin.connect();
+                bootOffsets = await admin.fetchTopicOffsets(kafkaConfig.topic);
+                await admin.disconnect();
+            } catch (_) { bootOffsets = null; }
+        }
         await consumer.connect();
-        await consumer.subscribe({ topic: kafkaConfig.topic, fromBeginning: false });
-        await consumer.run({ eachMessage: async ({ message }) => { processDarwinMessage(message); } });
-        console.log('Darwin Kafka consumer loop started — waiting for first message.');
+        await consumer.subscribe({ topic: kafkaConfig.topic, fromBeginning: !replayedOnBoot });
+        await consumer.run({
+            eachBatchAutoResolve: true,
+            eachBatch: async ({ batch }) => {
+                for (const message of batch.messages) processDarwinMessage(message);
+            }
+        });
+        if (!replayedOnBoot && Array.isArray(bootOffsets)) {
+            replayedOnBoot = true;
+            for (const p of bootOffsets) {
+                if (p && p.low != null) {
+                    consumer.seek({ topic: kafkaConfig.topic, partition: p.partition, offset: String(p.low) });
+                }
+            }
+            console.log('Darwin Kafka cold-boot replay started from retained topic low offsets.');
+        } else {
+            console.log('Darwin Kafka consumer loop started — waiting for first message.');
+        }
     } catch (error) {
         console.error('Failed to start Darwin consumer:', error.name);
         scheduleReconnect();

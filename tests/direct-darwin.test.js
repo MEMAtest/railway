@@ -26,6 +26,8 @@ test('only recent valid train-update frames count toward Darwin readiness', () =
     assert.equal(direct.decodeUpdate(record({ bytes: '{' }), now), null);
     assert.equal(direct.decodeUpdate(record({ uR: {}, ts: '2026-12-22T12:00:00Z' }), now), null);
     assert.equal(direct.decodeUpdate(record({ unrecognized: true }), now), null);
+    assert.equal(direct.decodeBootstrap(record({ bytes: JSON.stringify({ ...update, ts: '2026-12-23T11:15:00Z' }) }), now)?.live, false);
+    assert.equal(direct.decodeBootstrap(record({ bytes: JSON.stringify(update) }), now)?.live, true);
     assert.equal(direct.boardReady(true, new Date(now - 91_000), now), false);
     assert.equal(direct.boardReady(false, new Date(now), now), false);
     assert.equal(direct.boardReady(true, new Date(now - 1000), now), true);
@@ -64,4 +66,16 @@ test('train alert registry keeps confirmed state across a restart and drops expi
     assert.equal(createPushStore(file, now + PUSH_TTL_MS + 1).subs.size, 0);
     assert.equal(direct.validSubscription(subscription), true);
     assert.equal(direct.validSubscription({ ...subscription, endpoint: 'https://example.test/sub' }), false);
+});
+
+test('tsTerminus extracts only genuine terminating TS stops (arrival without departure or pass)', () => {
+    assert.equal(direct.tsTerminus([
+        { tpl: 'PNGEE', pta: '18:00', ptd: '18:01' },
+        { tpl: 'VICTRIC', pta: '18:22' }
+    ]), 'VICTRIC');
+    assert.equal(direct.tsTerminus([
+        { tpl: 'PNGEE', pta: '18:00', ptd: '18:01' },
+        { tpl: 'BRIXTON', wtp: '18:14' }
+    ]), null);
+    assert.equal(direct.tsTerminus([{ tpl: 'LNDNBDE', wta: '18:05', wtd: '18:06', pta: '18:05', ptd: '18:06' }]), null);
 });

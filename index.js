@@ -15,6 +15,8 @@ const fs = require('fs');
 const path = require('path');
 const { Kafka } = require('kafkajs');
 const webpush = require('web-push');
+const direct = require('./direct-darwin');
+const { createPushStore, PUSH_TTL_MS } = require('./push-store');
 
 const app = express();
 app.use(cors());
@@ -28,14 +30,24 @@ app.use(express.json());
 const VAPID_PUBLIC = (process.env.VAPID_PUBLIC_KEY || '').trim();
 const VAPID_PRIVATE = (process.env.VAPID_PRIVATE_KEY || '').trim();
 const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:alerts@tremaine-159cf.web.app').trim();
-const pushEnabled = !!(VAPID_PUBLIC && VAPID_PRIVATE);
+let pushEnabled = !!(VAPID_PUBLIC && VAPID_PRIVATE);
 if (pushEnabled) {
     try { webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE); }
-    catch (e) { console.error('Invalid VAPID keys:', e.message); }
+    catch (_) { pushEnabled = false; console.error('Invalid VAPID configuration'); }
 }
 // endpoint -> { subscription, rid, crs, dest, scheduledTime, lastPlat, lastCancelled, createdAt }
-const pushSubs = new Map();
-const PUSH_TTL_MS = 6 * 60 * 60 * 1000;   // same-day services; drop stale subs after 6h
+let pushStore;
+if (pushEnabled) {
+    try { pushStore = createPushStore(process.env.PUSH_SUBSCRIPTIONS_FILE); }
+    catch (_) { pushEnabled = false; console.error('Train alert storage unavailable'); }
+}
+const pushSubs = pushStore?.subs || new Map();
+
+function saveAlerts() {
+    if (!pushStore) return false;
+    try { pushStore.save(); return true; }
+    catch (_) { console.error('Could not persist train alert state'); return false; }
+}
 
 async function sendPush(sub, payload) {
     if (!pushEnabled) return;
@@ -43,7 +55,10 @@ async function sendPush(sub, payload) {
         await webpush.sendNotification(sub.subscription, JSON.stringify(payload));
     } catch (e) {
         // 404/410 = subscription gone (unsubscribed / expired) — forget it.
-        if (e.statusCode === 404 || e.statusCode === 410) pushSubs.delete(sub.subscription.endpoint);
+        if ((e.statusCode === 404 || e.statusCode === 410) && pushSubs.get(sub.subscription.endpoint) === sub) {
+            pushSubs.delete(sub.subscription.endpoint);
+            saveAlerts();
+        }
     }
 }
 
@@ -51,61 +66,57 @@ async function sendPush(sub, payload) {
 // this rid at this station if its platform was newly assigned/changed or it's cancelled.
 function maybeNotifyPush(crs, merged) {
     if (!pushEnabled || pushSubs.size === 0 || !merged.rid) return;
-    const plat = extractPlatform(merged.plat);
-    const cancelled = !!merged.cancelled;
+    const row = { platform: direct.publicPlatform(merged.plat), cancelled: !!merged.cancelled,
+        forecastStatus: direct.status(merged.dep, merged.cancelled) };
     for (const sub of pushSubs.values()) {
+        if (Date.now() - sub.createdAt > PUSH_TTL_MS) continue;
         if (sub.rid !== merged.rid || sub.crs !== crs) continue;
-        if (plat && plat !== '-' && plat !== sub.lastPlat) {
-            const changed = sub.lastPlat && sub.lastPlat !== '-';
-            sendPush(sub, {
-                title: changed ? `⚠️ Platform changed — ${sub.dest}` : `🚉 Platform ${plat} — ${sub.dest}`,
-                body: changed
-                    ? `Your ${sub.scheduledTime} to ${sub.dest} moved to Platform ${plat} (was ${sub.lastPlat}).`
-                    : `Your ${sub.scheduledTime} to ${sub.dest} will depart from Platform ${plat}.`,
-                tag: `plat-${sub.rid}`
-            });
-            sub.lastPlat = plat;
-        }
-        if (cancelled && !sub.lastCancelled) {
+        const change = direct.alertChange(sub, row);
+        if (!change) continue;
+        if (change.kind === 'cancelled') {
+            sub.lastCancelled = true;
+            if (!saveAlerts()) { sub.lastCancelled = false; continue; }
             sendPush(sub, {
                 title: `❌ Cancelled — ${sub.dest}`,
                 body: `Your ${sub.scheduledTime} to ${sub.dest} has been cancelled.`,
                 tag: `cancel-${sub.rid}`
             });
-            sub.lastCancelled = true;
+        } else {
+            const changed = change.kind === 'changed';
+            const plat = change.platform;
+            sub.lastPlat = plat;
+            if (!saveAlerts()) { sub.lastPlat = change.previous; continue; }
+            sendPush(sub, {
+                title: changed ? `⚠️ Platform changed — ${sub.dest}` : `🚉 Platform ${plat} — ${sub.dest}`,
+                body: changed
+                    ? `Your ${sub.scheduledTime} to ${sub.dest} moved to Platform ${plat} (was ${change.previous}).`
+                    : `Your ${sub.scheduledTime} to ${sub.dest} will depart from Platform ${plat}.`,
+                tag: `plat-${sub.rid}`
+            });
         }
     }
 }
 
 setInterval(() => {
     const now = Date.now();
+    let removed = false;
     for (const [ep, sub] of pushSubs) {
-        if (now - sub.createdAt > PUSH_TTL_MS) { pushSubs.delete(ep); continue; }
+        if (now - sub.createdAt > PUSH_TTL_MS) { pushSubs.delete(ep); removed = true; continue; }
         // Keep the tracked station "hot" so updateDeparture keeps firing for it — otherwise
         // a station cools after HOT_TTL_MS and the platform-change push never fires when the
         // user's tab is backgrounded (exactly when push matters).
         if (sub.crs) markHot(sub.crs);
     }
+    if (removed) saveAlerts();
 }, 10 * 60 * 1000);
 
 // ============================================
 // CONFIGURATION
 // ============================================
-const CONFIG = {
-    kafka: {
-        brokers: (process.env.KAFKA_BROKERS || 'pkc-z3p1v0.europe-west2.gcp.confluent.cloud:9092').split(','),
-        sasl: {
-            mechanism: 'plain',
-            username: process.env.KAFKA_USERNAME,
-            password: process.env.KAFKA_PASSWORD
-        },
-        ssl: true,
-        groupId: process.env.KAFKA_GROUP_ID || 'SC-989188c0-5e4a-49fd-98e6-767a0ba6a66c'
-    },
-    topic: 'prod-1010-Darwin-Train-Information-Push-Port-IIII2_0-JSON'
-};
+const kafkaConfig = direct.settings(process.env);
+const allowHuxley = process.env.HUXLEY_FALLBACK === 'true';
 
-const SEED_CRS = ['PNW', 'PNE', 'ANZ', 'BIK'];
+const SEED_CRS = ['PNW', 'PNE', 'ANZ', 'BIK', 'NWD'];
 const SEED_CRS_SET = new Set(SEED_CRS);
 
 const HOT_TTL_MS = 30 * 60 * 1000;
@@ -496,9 +507,7 @@ function calculateMinutes(timeStr) {
 
 // Shared expected-time extraction — handles both dep.at and dep['@t'] Darwin aliases.
 function extractExpectedTime(dep) {
-    if (!dep) return undefined;
-    if (typeof dep === 'object') return dep.at || dep['@t'] || undefined;
-    return dep;
+    return direct.forecast(dep) || undefined;
 }
 
 // Extract the best available time for eviction decisions.
@@ -611,18 +620,14 @@ async function fetchOvergroundStatus() {
 // ============================================
 // KAFKA CONSUMER
 // ============================================
-const kafka = new Kafka({
+const kafka = kafkaConfig.configured ? new Kafka({
     clientId: 'penge-dash-consumer',
-    brokers: CONFIG.kafka.brokers,
+    brokers: kafkaConfig.brokers,
     ssl: true,
-    sasl: {
-        mechanism: CONFIG.kafka.sasl.mechanism,
-        username: CONFIG.kafka.sasl.username,
-        password: CONFIG.kafka.sasl.password
-    },
+    sasl: kafkaConfig.sasl,
     connectionTimeout: 10000,
     requestTimeout: 30000
-});
+}) : null;
 
 // Reassigned on every (re)connect — KafkaJS crashed consumers cannot be reused.
 let consumer = null;
@@ -632,18 +637,15 @@ let reconnectTimer = null;
 // Central reconnect helper used by both the CRASH listener and the connect catch block.
 function scheduleReconnect() {
     kafkaConnected = false;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(startKafkaConsumer, 30000);
 }
 
 function processDarwinMessage(message) {
     try {
-        const wrapper = JSON.parse(message.value.toString());
-        // Set kafkaConnected on the first confirmed message (consumer.run() resolves as
-        // soon as the loop starts, not when messages actually flow — so we wait for proof).
-        if (!kafkaConnected) kafkaConnected = true;
-        messageCount++;
-        if (!wrapper.bytes) return;
-        const data = JSON.parse(wrapper.bytes);
+        const update = direct.decodeUpdate(message, Date.now());
+        if (!update) return;
+        const { data, sourceTime } = update;
 
         if (sampleMessages.length < 5) {
             sampleMessages.push({ keys: Object.keys(data), hasUR: !!data.uR, sample: JSON.stringify(data).substring(0, 500) });
@@ -661,11 +663,11 @@ function processDarwinMessage(message) {
             }
             if (data.uR.TS) {
                 const arr = Array.isArray(data.uR.TS) ? data.uR.TS : [data.uR.TS];
-                arr.forEach(ts => processTrainStatus(ts));
+                arr.forEach(ts => processTrainStatus(ts, sourceTime));
             }
             if (data.uR.schedule) {
                 const arr = Array.isArray(data.uR.schedule) ? data.uR.schedule : [data.uR.schedule];
-                arr.forEach(s => processSchedule(s));
+                arr.forEach(s => processSchedule(s, sourceTime));
             }
             if (data.uR.OW) {
                 const arr = Array.isArray(data.uR.OW) ? data.uR.OW : [data.uR.OW];
@@ -680,12 +682,14 @@ function processDarwinMessage(message) {
                 arr.forEach(a => processAssociation(a));
             }
         }
-        lastUpdate = new Date();
+        kafkaConnected = true;
+        messageCount++;
+        if (!lastUpdate || sourceTime > lastUpdate.getTime()) lastUpdate = new Date(sourceTime);
     } catch (e) { /* ignore malformed frames */ }
 }
 
-function processTrainStatus(ts) {
-    if (!ts.Location) return;
+function processTrainStatus(ts, sourceTime) {
+    if (!ts?.rid || !ts.Location) return;
     const locations = Array.isArray(ts.Location) ? ts.Location : [ts.Location];
 
     locations.forEach(loc => {
@@ -694,11 +698,11 @@ function processTrainStatus(ts) {
         const crs = tiplocToCrs(loc.tpl);
         if (!crs || !isHot(crs)) return;
         updateDeparture(crs, {
-            rid: ts.rid, uid: ts.uid, ssd: ts.ssd, tpl: loc.tpl,
+            rid: ts.rid, uid: ts.uid, ssd: ts.ssd, tpl: loc.tpl, sourceTime,
             pta: loc.pta, ptd: loc.ptd, wta: loc.wta, wtd: loc.wtd,
             arr: loc.arr, dep: loc.dep,
             ...(loc.plat !== undefined ? { plat: loc.plat } : {}),
-            cancelled: loc.can === 'true' || loc.can === true,
+            ...(loc.can != null ? { cancelled: direct.flag(loc.can) } : {}),
             delayed: !!ts.LateReason,
             lateReason: resolveReasonCode(ts.LateReason, LATE_REASONS),
             cancelReason: resolveReasonCode(ts.CancelReason, CANCEL_REASONS)
@@ -709,8 +713,8 @@ function processTrainStatus(ts) {
     });
 }
 
-function processSchedule(schedule) {
-    if (!schedule.OR && !schedule.IP && !schedule.DT) return;
+function processSchedule(schedule, sourceTime) {
+    if (!schedule?.rid || (!schedule.OR && !schedule.IP && !schedule.DT)) return;
     const points = [
         ...(schedule.OR ? [schedule.OR] : []),
         ...(schedule.IP ? (Array.isArray(schedule.IP) ? schedule.IP : [schedule.IP]) : []),
@@ -742,7 +746,7 @@ function processSchedule(schedule) {
         const crs = tiplocToCrs(p.tpl);
         if (!crs || !isHot(crs)) return;
         updateDeparture(crs, {
-            rid: schedule.rid, uid: schedule.uid, ssd: schedule.ssd, tpl: p.tpl,
+            rid: schedule.rid, uid: schedule.uid, ssd: schedule.ssd, tpl: p.tpl, sourceTime,
             toc: schedule.toc, pta: p.pta, ptd: p.ptd, wta: p.wta, wtd: p.wtd,
             ...(p.plat !== undefined ? { plat: p.plat } : {}),
             activity: p.act,
@@ -789,6 +793,7 @@ function keepEntry(d) {
 
 function updateDeparture(crs, trainData) {
     const list = departures[crs] || (departures[crs] = []);
+    trainData = Object.fromEntries(Object.entries(trainData).filter(([, value]) => value !== undefined));
     trainData.stationCode = crs;
 
     // Backfill destination from the rid cache when the schedule message hasn't arrived yet
@@ -797,11 +802,9 @@ function updateDeparture(crs, trainData) {
         trainData.destination = ridToDestination.get(trainData.rid);
     }
 
-    const refTime = evictionTime(trainData);
-    if (refTime) trainData.mins = calculateMinutes(refTime);
-
     const i = list.findIndex(d => d.rid === trainData.rid);
     if (i >= 0) {
+        if (list[i].sourceTime > trainData.sourceTime) return;
         const merged = { ...list[i], ...trainData, updatedAt: Date.now() };
         if (merged.destination == null && list[i].destination != null) merged.destination = list[i].destination;
         if (merged.plat == null && list[i].plat != null) merged.plat = list[i].plat;
@@ -809,9 +812,13 @@ function updateDeparture(crs, trainData) {
         if (merged.destination == null && ridToDestination.has(merged.rid)) {
             merged.destination = ridToDestination.get(merged.rid);
         }
+        const refTime = evictionTime(merged);
+        if (refTime) merged.mins = calculateMinutes(refTime);
         list[i] = merged;
         maybeNotifyPush(crs, merged);
     } else {
+        const refTime = evictionTime(trainData);
+        if (refTime) trainData.mins = calculateMinutes(refTime);
         list.push({ ...trainData, createdAt: Date.now(), updatedAt: Date.now() });
     }
 
@@ -835,8 +842,8 @@ setInterval(() => {
 setInterval(fetchOvergroundStatus, 5 * 60 * 1000);
 
 async function startKafkaConsumer() {
-    if (!CONFIG.kafka.sasl.username || !CONFIG.kafka.sasl.password) {
-        console.error('KAFKA_USERNAME / KAFKA_PASSWORD not set — Darwin feed disabled. Set them in the Render environment.');
+    if (!kafka) {
+        console.error('Darwin unavailable: incomplete RDM Kafka configuration.');
         return;
     }
     // Create a fresh consumer on every (re)start. KafkaJS crashed consumers are in a
@@ -844,19 +851,19 @@ async function startKafkaConsumer() {
     if (consumer) {
         try { await consumer.disconnect(); } catch (e) { /* already dead */ }
     }
-    consumer = kafka.consumer({ groupId: CONFIG.kafka.groupId });
+    consumer = kafka.consumer({ groupId: kafkaConfig.groupId });
     consumer.on(consumer.events.CRASH, (e) => {
-        console.error('Kafka consumer crashed:', e.payload?.error?.message || e.payload?.error);
+        console.error('Darwin consumer crashed:', e.payload?.error?.name || 'Error');
         scheduleReconnect();
     });
     try {
         console.log('Connecting to Darwin Kafka...');
         await consumer.connect();
-        await consumer.subscribe({ topic: CONFIG.topic, fromBeginning: false });
+        await consumer.subscribe({ topic: kafkaConfig.topic, fromBeginning: false });
         await consumer.run({ eachMessage: async ({ message }) => { processDarwinMessage(message); } });
         console.log('Darwin Kafka consumer loop started — waiting for first message.');
     } catch (error) {
-        console.error('Failed to start Kafka consumer:', error.message);
+        console.error('Failed to start Darwin consumer:', error.name);
         scheduleReconnect();
     }
 }
@@ -865,7 +872,7 @@ async function startKafkaConsumer() {
 // FORMATTING
 // ============================================
 function formatDepartures(deps, originCrs) {
-    return (deps || []).map(d => {
+    return (deps || []).filter(d => direct.clock(d.ptd) && direct.status(d.dep, d.cancelled) !== 'actual').map(d => {
         // Last-chance destination lookup: schedule messages may arrive after TS updates,
         // so the ridToDestination map may now have a TIPLOC that wasn't set at ingest time.
         const destTiploc = d.destination
@@ -875,9 +882,10 @@ function formatDepartures(deps, originCrs) {
         return {
             destination,
             scheduledTime: d.ptd || d.wtd || '',
-            expectedTime: extractExpectedTime(d.dep),
-            platform: extractPlatform(d.plat),
-            mins: d.mins,
+            expectedTime: direct.forecast(d.dep),
+            forecastStatus: direct.status(d.dep, d.cancelled),
+            platform: direct.publicPlatform(d.plat),
+            mins: calculateMinutes(d.cancelled ? d.ptd : direct.forecast(d.dep) || d.ptd),
             cancelled: d.cancelled || false,
             delayed: d.delayed || false,
             reason,
@@ -889,7 +897,7 @@ function formatDepartures(deps, originCrs) {
             // Split / join / continues-as, when the service has an association.
             association: d.rid ? associationLabel(d.rid) : null
         };
-    });
+    }).filter(d => d.destination && Number.isFinite(d.mins) && d.mins >= -1 && d.mins <= 120).sort((a, b) => a.mins - b.mins);
 }
 
 // ============================================
@@ -964,11 +972,13 @@ async function fetchHuxleyBoard(crs) {
 app.get('/health', (req, res) => {
     res.json({
         status: 'ok', kafkaConnected, lastUpdate, messageCount,
+        directReady: direct.boardReady(kafkaConnected, lastUpdate), directConfigured: kafkaConfig.configured,
         referenceLoaded: refByCrs.size, hotStations: hot.size, trackedStations: Object.keys(departures).length
     });
 });
 
 app.get('/api/board', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     let crs = (req.query.crs || '').toString().trim().toUpperCase();
     if (!crs && req.query.lat != null && req.query.lon != null) {
         crs = nearestCrs(parseFloat(req.query.lat), parseFloat(req.query.lon)) || '';
@@ -978,50 +988,69 @@ app.get('/api/board', async (req, res) => {
     }
     markHot(crs);
     const rec = refByCrs.get(crs);
-    const board = departures[crs] || [];
+    const board = formatDepartures(departures[crs], crs);
     const station = { crs, name: rec.name, lat: rec.lat, lon: rec.lon };
-    if (!kafkaConnected || board.length === 0) {
+    const ready = direct.boardReady(kafkaConnected, lastUpdate);
+    if ((!ready || !board.length) && allowHuxley && req.query.direct !== '1') {
         try {
             const deps = await fetchHuxleyBoard(crs);
             return res.json({ timestamp: new Date(), lastUpdate, station, warming: false, source: 'huxley', departures: deps });
         } catch (e) {
             console.warn(`Huxley fallback failed for ${crs}: ${e.message}`);
-            if (!kafkaConnected) return res.status(503).json({ error: 'Live trains unavailable', station });
         }
     }
+    if (!ready || !board.length) return res.status(503).json({ error: ready ? 'Direct station board warming' : 'Direct Darwin unavailable', station });
     res.json({
         timestamp: new Date(), lastUpdate, station,
-        warming: board.length === 0,
+        warming: false,
         source: 'darwin',
-        departures: formatDepartures(board, crs)
+        departures: board
     });
 });
 
 // ---- Web push: VAPID public key + subscribe/unsubscribe for a tracked train ----
 app.get('/api/push/vapid', (req, res) => {
-    res.json({ publicKey: VAPID_PUBLIC || null, enabled: pushEnabled });
+    res.set('Cache-Control', 'no-store');
+    const enabled = pushEnabled && direct.boardReady(kafkaConnected, lastUpdate);
+    res.json({ publicKey: enabled ? VAPID_PUBLIC : null, enabled });
 });
 
 app.post('/api/push/subscribe', (req, res) => {
-    if (!pushEnabled) return res.status(503).json({ error: 'push not configured' });
-    const { subscription, rid, crs, dest, scheduledTime, platform } = req.body || {};
-    if (!subscription || !subscription.endpoint || !rid || !crs) {
-        return res.status(400).json({ error: 'subscription, rid and crs are required' });
+    if (!pushEnabled || !direct.boardReady(kafkaConnected, lastUpdate)) return res.status(503).json({ error: 'Live train alerts unavailable' });
+    const { subscription, rid, crs } = req.body || {};
+    if (!direct.validSubscription(subscription) || typeof rid !== 'string' || !/^[A-Z]{3}$/i.test(crs || '')) {
+        return res.status(400).json({ error: 'A supported push subscription and a live train are required' });
     }
     const CRS = String(crs).toUpperCase();
+    const row = formatDepartures(departures[CRS], CRS).find(d => d.rid === rid);
+    if (!row || row.cancelled || row.mins < 0) return res.status(409).json({ error: 'Train is not on the live board' });
+    if (pushSubs.size >= 1000 && !pushSubs.has(subscription.endpoint)) return res.status(429).json({ error: 'Alert capacity reached' });
     markHot(CRS);   // keep the tracked station warm so we keep seeing its updates
+    const prior = pushSubs.get(subscription.endpoint);
     pushSubs.set(subscription.endpoint, {
-        subscription, rid, crs: CRS, dest: dest || 'your train',
-        scheduledTime: scheduledTime || '', lastPlat: platform || '-',
+        subscription, rid, crs: CRS, dest: row.destination,
+        scheduledTime: row.scheduledTime, lastPlat: row.platform,
         lastCancelled: false, createdAt: Date.now()
     });
+    if (!saveAlerts()) {
+        if (prior) pushSubs.set(subscription.endpoint, prior);
+        else pushSubs.delete(subscription.endpoint);
+        return res.status(503).json({ error: 'Could not save train alert' });
+    }
     res.json({ ok: true, tracking: { rid, crs: CRS } });
 });
 
 app.post('/api/push/unsubscribe', (req, res) => {
     const b = req.body || {};
     const ep = b.endpoint || (b.subscription && b.subscription.endpoint);
-    if (ep) pushSubs.delete(ep);
+    const prior = pushSubs.get(ep);
+    if (prior) {
+        pushSubs.delete(ep);
+        if (!saveAlerts()) {
+            pushSubs.set(ep, prior);
+            return res.status(503).json({ error: 'Could not remove train alert' });
+        }
+    }
     res.json({ ok: true });
 });
 
@@ -1271,6 +1300,7 @@ app.listen(PORT, () => {
     console.log(`Darwin API server running on port ${PORT}`);
     console.log(`Seed (always-hot) stations: ${SEED_CRS.join(', ')}`);
     fetchOvergroundStatus();
+    for (const sub of pushSubs.values()) markHot(sub.crs);
     startKafkaConsumer();
 });
 

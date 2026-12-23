@@ -16,7 +16,7 @@ const path = require('path');
 const { Kafka } = require('kafkajs');
 const webpush = require('web-push');
 const direct = require('./direct-darwin');
-const { createPushStore, PUSH_TTL_MS } = require('./push-store');
+const { createPushStore, createLinePushStore, cleanLineIds, lineStatusChanges, PUSH_TTL_MS, LINE_PUSH_TTL_MS } = require('./push-store');
 
 const app = express();
 app.use(cors());
@@ -37,17 +37,99 @@ if (pushEnabled) {
 }
 // endpoint -> { subscription, rid, crs, dest, scheduledTime, lastPlat, lastCancelled, createdAt }
 let pushStore;
+let linePushStore;
 if (pushEnabled) {
     try { pushStore = createPushStore(process.env.PUSH_SUBSCRIPTIONS_FILE); }
     catch (_) { pushEnabled = false; console.error('Train alert storage unavailable'); }
 }
+if (pushEnabled) {
+    const lineFile = process.env.LINE_PUSH_SUBSCRIPTIONS_FILE
+        || (process.env.PUSH_SUBSCRIPTIONS_FILE ? path.join(path.dirname(process.env.PUSH_SUBSCRIPTIONS_FILE), 'line-push-subs.json') : null);
+    if (lineFile) {
+        try { linePushStore = createLinePushStore(lineFile); }
+        catch (_) { console.error('Line alert storage unavailable'); }
+    }
+}
 const pushSubs = pushStore?.subs || new Map();
+const linePushSubs = linePushStore?.subs || new Map();
 
 function saveAlerts() {
     if (!pushStore) return false;
     try { pushStore.save(); return true; }
     catch (_) { console.error('Could not persist train alert state'); return false; }
 }
+
+function saveLineAlerts() {
+    if (!linePushStore) return false;
+    try { linePushStore.save(); return true; }
+    catch (_) { console.error('Could not persist line alert state'); return false; }
+}
+
+async function fetchTflLineStatuses(lineIds) {
+    const ids = cleanLineIds(lineIds);
+    if (!ids.length) return {};
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+        const res = await fetch(`https://api.tfl.gov.uk/Line/${ids.map(encodeURIComponent).join(',')}/Status`, { signal: ctrl.signal });
+        if (!res.ok) return {};
+        const arr = await res.json();
+        const out = {};
+        for (const line of (Array.isArray(arr) ? arr : [])) {
+            const ls = (line.lineStatuses || []).slice().sort((a, b) => (a.statusSeverity ?? 99) - (b.statusSeverity ?? 99))[0];
+            if (line.id && ls) {
+                out[line.id] = {
+                    name: line.name || line.id,
+                    status: ls.statusSeverityDescription || 'Good Service',
+                    reason: ls.reason || ls.disruption?.description || ''
+                };
+            }
+        }
+        return out;
+    } catch (_) {
+        return {};
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function pollFavouriteLineAlerts() {
+    if (!pushEnabled || !linePushStore || linePushSubs.size === 0) return;
+    const now = Date.now();
+    let expired = false;
+    const allIds = new Set();
+    for (const [ep, sub] of linePushSubs) {
+        if (now - sub.updatedAt > LINE_PUSH_TTL_MS) { linePushSubs.delete(ep); expired = true; continue; }
+        (sub.lineIds || []).forEach(id => allIds.add(id));
+    }
+    if (expired) saveLineAlerts();
+    if (!allIds.size) return;
+    const currentMap = await fetchTflLineStatuses([...allIds]);
+    if (!Object.keys(currentMap).length) return;
+    for (const [ep, sub] of linePushSubs) {
+        const { events, nextStatuses } = lineStatusChanges(sub, currentMap);
+        const changed = JSON.stringify(nextStatuses) !== JSON.stringify(sub.lastStatuses || {});
+        if (!changed) continue;
+        sub.lastStatuses = nextStatuses;
+        if (!saveLineAlerts()) continue;
+        for (const ev of events) {
+            const payload = ev.kind === 'recovered'
+                ? { title: `✅ ${ev.name} — Good Service`, body: `${ev.name} is back to Good Service.`, tag: `line-${ev.lineId}`, url: '/#lines' }
+                : { title: `⚠️ ${ev.name} — ${ev.status}`, body: ev.reason ? ev.reason.slice(0, 180) : `${ev.name} is reporting ${ev.status}.`, tag: `line-${ev.lineId}`, url: '/#lines' };
+            try {
+                await webpush.sendNotification(sub.subscription, JSON.stringify(payload));
+            } catch (e) {
+                if ((e.statusCode === 404 || e.statusCode === 410) && linePushSubs.get(ep) === sub) {
+                    linePushSubs.delete(ep);
+                    saveLineAlerts();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+setInterval(() => { pollFavouriteLineAlerts().catch(() => {}); }, 5 * 60 * 1000);
 
 async function sendPush(sub, payload) {
     if (!pushEnabled) return;
@@ -1091,6 +1173,46 @@ app.post('/api/push/unsubscribe', (req, res) => {
         if (!saveAlerts()) {
             pushSubs.set(ep, prior);
             return res.status(503).json({ error: 'Could not remove train alert' });
+        }
+    }
+    res.json({ ok: true });
+});
+
+app.post('/api/push/lines/subscribe', async (req, res) => {
+    if (!pushEnabled || !linePushStore) return res.status(503).json({ error: 'Favourite line alerts unavailable' });
+    const { subscription, lineIds } = req.body || {};
+    const ids = cleanLineIds(lineIds);
+    if (!direct.validSubscription(subscription) || !ids.length) {
+        return res.status(400).json({ error: 'A supported push subscription and at least one valid line are required' });
+    }
+    if (linePushSubs.size >= 1000 && !linePushSubs.has(subscription.endpoint)) {
+        return res.status(429).json({ error: 'Alert capacity reached' });
+    }
+    const prior = linePushSubs.get(subscription.endpoint);
+    const currentMap = await fetchTflLineStatuses(ids);
+    const lastStatuses = {};
+    ids.forEach(id => {
+        if (currentMap[id]?.status) lastStatuses[id] = currentMap[id].status;
+        else if (prior?.lastStatuses?.[id]) lastStatuses[id] = prior.lastStatuses[id];
+    });
+    linePushSubs.set(subscription.endpoint, { subscription, lineIds: ids, lastStatuses, updatedAt: Date.now() });
+    if (!saveLineAlerts()) {
+        if (prior) linePushSubs.set(subscription.endpoint, prior);
+        else linePushSubs.delete(subscription.endpoint);
+        return res.status(503).json({ error: 'Could not save line alerts' });
+    }
+    res.json({ ok: true, lineIds: ids });
+});
+
+app.post('/api/push/lines/unsubscribe', (req, res) => {
+    const b = req.body || {};
+    const ep = b.endpoint || (b.subscription && b.subscription.endpoint);
+    const prior = linePushSubs.get(ep);
+    if (prior) {
+        linePushSubs.delete(ep);
+        if (!saveLineAlerts()) {
+            linePushSubs.set(ep, prior);
+            return res.status(503).json({ error: 'Could not remove line alerts' });
         }
     }
     res.json({ ok: true });

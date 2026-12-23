@@ -2,21 +2,23 @@ name: Keep Darwin Backend Alive
 
 on:
   schedule:
-    # Run every 10 minutes
-    - cron: '*/10 * * * *'
+    # Run every 15 minutes
+    - cron: '*/15 * * * *'
   workflow_dispatch: # Allow manual trigger
+
+permissions:
+  contents: read
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
-      - name: Ping Darwin Backend
+      - name: Check Direct Darwin Health
         run: |
-          echo "Pinging Darwin backend..."
-          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://railway-tlmc.onrender.com/health || echo "000")
-          echo "Response: $HTTP_STATUS"
-          if [ "$HTTP_STATUS" = "200" ]; then
-            echo "Backend is alive!"
-          else
-            echo "Backend may be waking up (status: $HTTP_STATUS)"
-          fi
+          BODY=$(curl -fsS --max-time 10 https://rail-89-167-95-173.sslip.io/health)
+          node -e "
+            const h = JSON.parse(process.argv[1]);
+            console.log('Health:', JSON.stringify({ status: h.status, kafkaConnected: h.kafkaConnected, directReady: h.directReady, messageCount: h.messageCount }));
+            if (!h.kafkaConnected || !h.directReady) process.exit(1);
+          " "$BODY"
